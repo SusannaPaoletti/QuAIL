@@ -1066,8 +1066,13 @@ class OptunaExperiment:
                 existing_study = optuna.load_study(
                     study_name=study_name,
                     storage=self.storage_url,
+                    sampler=TPESampler(seed=self.optuna_sampler_seed),
                 )
-                trials_completed = len([t for t in existing_study.trials if t.state == optuna.trial.TrialState.COMPLETE])
+                # Pruned trials (every seed failed) count as finished: re-running
+                # them would only add extra trials to an already-finished study.
+                # RUNNING trials left over from an interrupted run are not counted.
+                finished_states = (optuna.trial.TrialState.COMPLETE, optuna.trial.TrialState.PRUNED)
+                trials_completed = len([t for t in existing_study.trials if t.state in finished_states])
 
                 # Curriculum-only on AR/NAR always uses 3 trials (3 strategies)
                 target_trials = self.n_trials
@@ -1093,7 +1098,7 @@ class OptunaExperiment:
                         lambda trial: self._objective(trial, dataset_name, data_mode, model_type,
                                                       use_curriculum, use_gate, preparation),
                         n_trials=target_trials - trials_completed,
-                        n_jobs=1,
+                        n_jobs=self.n_jobs_optuna,
                         show_progress_bar=(self.verbose > 0),
                     )
                     study = existing_study

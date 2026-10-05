@@ -6,6 +6,7 @@ data_cleaned_learn2clean/*
 data_cleaned_diffprep/*
 results/*
 results_old/*
+bk_results/*
 analysis/plots/*
 analysis/reports/*
 data_cleaned/*

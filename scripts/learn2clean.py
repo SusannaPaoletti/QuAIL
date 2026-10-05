@@ -378,6 +378,43 @@ class Normalizer:
 # learn2clean.imputation.imputer
 # ===========================================================================
 
+def _categorical_levels(df: pd.DataFrame) -> Dict[str, np.ndarray]:
+    """Sorted observed values of every numeric-coded ``cat_`` column of ``df``."""
+    levels = {}
+    for col in df.columns:
+        if col.startswith("cat_") and pd.api.types.is_numeric_dtype(df[col]):
+            observed = np.unique(df[col].dropna().to_numpy(dtype=float))
+            if observed.size:
+                levels[col] = observed
+    return levels
+
+
+def _snap_categoricals(df: pd.DataFrame, levels: Dict[str, np.ndarray]) -> pd.DataFrame:
+    """
+    Map every value of the numeric-coded ``cat_`` columns to the nearest level
+    in ``levels``.
+
+    L2C-PORT: upstream's numerical imputers (EM, MICE, KNN, MEAN, MEDIAN) work
+    on ``select_dtypes(['number'])``, so a categorical column stored as integer
+    codes is imputed as if it were continuous and comes out with fractional
+    codes that are no category at all — every one of them then becomes its own
+    one-hot column downstream (nomao: 85 -> 35k columns). Observed values are
+    already levels and map to themselves; only the imputed cells move.
+    """
+    for col, lv in levels.items():
+        if col not in df.columns or not pd.api.types.is_numeric_dtype(df[col]):
+            continue
+        x = df[col].to_numpy(dtype=float, copy=True)
+        ok = ~np.isnan(x)
+        if not ok.any():
+            continue
+        pos = np.clip(np.searchsorted(lv, x[ok]), 1, max(len(lv) - 1, 1))
+        lo, hi = lv[pos - 1], lv[np.minimum(pos, len(lv) - 1)]
+        x[ok] = np.where(np.abs(x[ok] - lo) <= np.abs(hi - x[ok]), lo, hi)
+        df[col] = x
+    return df
+
+
 class Imputer:
     """
     Replace or remove the missing values using a particular strategy.
@@ -624,6 +661,11 @@ class Imputer:
                         "'KNN', 'RAND', 'MF', 'MEAN', 'MEDIAN', or 'DROP'"
                     )
 
+                levels = _categorical_levels(d)
+                dn = _snap_categoricals(dn, levels)
+                if self._recording and self.fitted_ is not None:
+                    self.fitted_["cat_levels"] = levels
+
                 self._recording = False
                 impd[key] = dn
                 _p("After imputation:", impd[key].isnull().sum().sum(), "missing values")
@@ -712,6 +754,8 @@ def apply_fitted_step(df: pd.DataFrame, step: Dict) -> pd.DataFrame:
                 na_idx = out.index[out[col].isna()]
                 if len(na_idx):
                     out.loc[na_idx, col] = rs.choice(observed, size=len(na_idx), replace=True)
+        if step.get("cat_levels"):
+            out = _snap_categoricals(out, step["cat_levels"])
         return out
 
     raise ValueError(f"Unknown fitted step: {step!r}")
