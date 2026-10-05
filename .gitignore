@@ -4,6 +4,7 @@ data_preprocessed/*
 data_cleaned_saga/*
 data_cleaned_learn2clean/*
 data_cleaned_diffprep/*
+data_cleaned_ctxpipe/*
 results/*
 results_old/*
 bk_results/*
