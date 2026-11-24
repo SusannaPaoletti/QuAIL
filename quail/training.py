@@ -68,6 +68,8 @@ def fit(
     device: str = "cpu",
     random_seed: Union[int, str] = 42,
     verbose: Union[int, str] = 1,
+    federated_local: bool = False,
+    num_classes_override: Optional[int] = None,
 ) -> Tuple[nn.Module, Dict[str, List[float]]]:
     """
     Train a PyTorch model on tabular data with comprehensive training features.
@@ -210,7 +212,7 @@ def fit(
 
     # Wrap model with quail layer if requested
     original_model = model
-    if use_gate:
+    if use_gate and not isinstance(model, GatedModel):
         input_dim = X_train.shape[1]
         model = GatedModel(
             base_model=model,
@@ -238,7 +240,10 @@ def fit(
         all_labels = [y_train, y_val]
         if y_test is not None:
             all_labels.append(y_test)
-        num_classes = len(np.unique(np.concatenate(all_labels)))
+        num_classes = (
+            int(num_classes_override) if num_classes_override is not None
+            else len(np.unique(np.concatenate(all_labels)))
+        )
 
     # Setup loss function
     criterion = _get_loss_function(
@@ -437,13 +442,13 @@ def fit(
             best_model_state = copy.deepcopy(model.state_dict())
 
         # Early stopping check
-        if early_stopping(val_loss, val_metrics[primary_metric], task):
+        if not federated_local and early_stopping(val_loss, val_metrics[primary_metric], task):
             if verbose > 0:
                 print(f"\nEarly stopping triggered at epoch {epoch+1}")
             break
 
     # Load best model
-    if best_model_state is not None:
+    if best_model_state is not None and not federated_local:
         model.load_state_dict(best_model_state)
         if verbose > 0:
             print(f"\nRestored best model from epoch with val_{primary_metric}: {best_val_metric:.4f}")

@@ -215,6 +215,60 @@ poisoning:
 # Federated Learning Settings
 # ---------------------------
 # TODO: client partitioning and aggregation settings (see README.md, "TODO").
+# Federated Learning Settings
+# ---------------------------
+federated:
+
+  # Client partitioning (IID / Dirichlet non-IID)
+  partitioning:
+
+    # Number of clients (hospitals)
+    num_clients: 5
+
+    # 'iid' or 'non_iid'
+    distribution: iid
+
+    # Non-IID heterogeneity level (1-5)
+    heterogeneity_level: 3
+
+    # Dirichlet concentration parameters
+    # Higher alpha = lower expected label heterogeneity
+    dirichlet_alpha:
+      1: 10.0
+      2: 5.0
+      3: 2.0
+      4: 1.0
+      5: 0.5
+
+    # Maximum ratio between largest and smallest client
+    # null = no size constraint
+    max_size_ratio: 2.0
+
+    # Minimum number of samples per client
+    min_samples_per_client: 1
+
+    # Maximum attempts to generate a valid partition
+    max_attempts: 1000
+
+    # Random seed for reproducibility
+    seed: 42
+  
+  corruption:
+
+    # ar oppure nar
+    mode: ar
+
+    # uniform, non_uniform_a, non_uniform_b, non_uniform_c
+    scenario: uniform
+
+    # Preset per ogni client
+    client_presets: [20, 20, 20, 20]
+
+    # Percentuale di colonne pulite per ogni client
+    client_clean_feature_fracs: [0.40, 0.40, 0.40, 0.40]
+
+    # Percentuale del dataset locale destinata alla validation
+    val_size: 0.20
 
 # Output Settings
 # ---------------
