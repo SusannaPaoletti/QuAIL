@@ -291,9 +291,13 @@ def fit(
     # Initialize history with comprehensive metrics
     history = {
         "train_loss": [],
+        "train_task_loss": [],
+        "train_gate_loss": [],
+        "train_weighted_gate_loss": [],
         "val_loss": [],
         "learning_rate": [],
     }
+
     if X_test is not None:
         history["test_loss"] = []
 
@@ -315,6 +319,7 @@ def fit(
     if use_gate:
         history["gate_weights"] = []
         history["gate_loss_weight"] = []
+        history["gate_anchor"] = []
 
     # Training loop
     best_model_state = None
@@ -327,26 +332,56 @@ def fit(
     # pulled toward their reliability values throughout the entire run.
     # When quality is absent we anchor to the initial quail values so the
     # quail at least stays near its starting point.
+    #gate_anchor = None
+    #if use_gate:
+        #if feature_quality is not None:
+            #gate_quality_weights = _compute_gate_quality_weights(
+                #feature_quality=feature_quality,
+                #weighting_strategy=gate_quality_weighting,
+            #)
+            #gate_quality_weights = torch.FloatTensor(gate_quality_weights).to(device)
+            #gate_anchor = torch.FloatTensor(feature_quality).to(device)
+        #else:
+            #gate_anchor = model.gate.data.clone().detach()
+
+    # Initialize quality-dependent regularization weights and proximal anchor
     gate_anchor = None
+
     if use_gate:
+        
         if feature_quality is not None:
             gate_quality_weights = _compute_gate_quality_weights(
                 feature_quality=feature_quality,
                 weighting_strategy=gate_quality_weighting,
             )
-            gate_quality_weights = torch.FloatTensor(gate_quality_weights).to(device)
-            gate_anchor = torch.FloatTensor(feature_quality).to(device)
-        else:
-            gate_anchor = model.gate.data.clone().detach()
+            gate_quality_weights = torch.FloatTensor(
+                gate_quality_weights
+            ).to(device)
+
+        # Initialize the anchor from the initial gate configuration
+        gate_anchor = model.gate.detach().clone()
 
     # Determine primary metric
     primary_metric = "f1" if task == "classification" else "r2"
 
-    for epoch in range(epochs):
+   # for epoch in range(epochs):
         # Update quail loss weight
-        current_gate_loss_weight = gate_loss_scheduler_fn(epoch) if use_gate else 0.0
+       # current_gate_loss_weight = gate_loss_scheduler_fn(epoch) if use_gate else 0.0
         # FIX 1.2: anchor is fixed — no per-epoch reset here
+    for epoch in range(epochs):
+    # Periodically update the proximal anchor
+        if (
+            use_gate
+            and gate_anchor_interval > 0
+            and epoch > 0
+            and epoch % gate_anchor_interval == 0
+        ):
+            gate_anchor = model.gate.detach().clone()
 
+        # Update QuAIL regularization coefficient
+        current_gate_loss_weight = (
+            gate_loss_scheduler_fn(epoch) if use_gate else 0.0
+        )    
         # Training phase
         train_loss, train_metrics = _train_epoch(
             model=model,
@@ -415,9 +450,17 @@ def fit(
 
         # Record quail weights
         if use_gate:
-            gate_weights = model.gate.data.cpu().numpy()  # FIX 1.1: Parameter vector, not diagonal of matrix
-            history["gate_weights"].append(gate_weights.copy())
-            history["gate_loss_weight"].append(current_gate_loss_weight)
+            #gate_weights = model.gate.data.cpu().numpy()  # FIX 1.1: Parameter vector, not diagonal of matrix
+            #gate_weights = model.gate.detach().cpu().numpy()
+            history["gate_weights"].append(
+                model.gate.detach().cpu().numpy().copy()
+            )
+            history["gate_loss_weight"].append(
+                current_gate_loss_weight
+            )
+            history["gate_anchor"].append(
+                gate_anchor.detach().cpu().numpy().copy()
+            )
 
         # Print progress
         if verbose > 0:
@@ -469,6 +512,8 @@ class GatedModel(nn.Module):
         super().__init__()
         self.base_model = base_model
         # FIX 1.1: genuine D-dim vector, not a D×D matrix whose off-diagonals are dead weight
+        #self.gate = nn.Parameter(torch.empty(input_dim))
+        # Learnable gate vector with one parameter per input feature
         self.gate = nn.Parameter(torch.empty(input_dim))
 
         if gate_init == "ones":
@@ -611,6 +656,8 @@ def _compute_gate_quality_weights(
     # Min-max would destroy the absolute reliability information: a dataset where all
     # features are 0.91-0.95 reliable would treat the 0.91 feature as maximally bad,
     # indistinguishable from a genuinely 0.50-reliable feature in another dataset.
+
+    # Compute feature unreliability while preserving absolute quality scores
     inv_quality = 1.0 - np.clip(feature_quality, 0.0, 1.0)
 
     if weighting_strategy == "linear":
@@ -773,6 +820,9 @@ def _train_epoch(
     """Train for one epoch."""
     model.train()
     total_loss = 0.0
+    total_task_loss = 0.0
+    total_gate_loss = 0.0
+    total_weighted_gate_loss = 0.0
     all_predictions = []
     all_targets = []
     all_probabilities = [] if task == "classification" else None
@@ -786,16 +836,24 @@ def _train_epoch(
             batch_X, batch_y_a, batch_y_b, lam = _mixup_data(
                 batch_X, batch_y, mixup_alpha, device
             )
-
+        
         # Forward pass
         optimizer.zero_grad()
         outputs = model(batch_X)
 
-        # Compute loss
+        # Compute task loss
         if mixup_alpha > 0 and task == "classification":
-            loss = lam * criterion(outputs, batch_y_a) + (1 - lam) * criterion(outputs, batch_y_b)
+            loss = (
+                 lam * criterion(outputs, batch_y_a)
+                + (1 - lam) * criterion(outputs, batch_y_b)
+         )
         else:
             loss = criterion(outputs, batch_y)
+
+        # Record individual loss components
+        task_loss_value = loss.detach().item()
+        gate_loss_value = 0.0
+        weighted_gate_loss_value = 0.0
 
         # Add L1 regularization if enabled
         # FIX 1.4: exclude quail — it has its own dedicated regularizer (L_quail)
@@ -806,18 +864,27 @@ def _train_epoch(
                 l1_norm = sum(p.abs().sum() for p in model.parameters())
             loss = loss + l1_lambda * l1_norm
 
-        # Add quail proximal loss if enabled
-        if use_gate and gate_anchor is not None and gate_loss_weight > 0:
+        # Add quality-aware proximal regularization
+        if use_gate and gate_anchor is not None:
             # FIX 1.1: model.gate is now a D-dim Parameter vector, not a D×D Linear
             # FIX 1.2: gate_anchor is a fixed quality target set before training begins
+            # Squared distance from the current proximal anchor
             gate_diff = (model.gate - gate_anchor) ** 2
 
-            # Weight by feature quality if provided
+            # Apply feature-quality-dependent penalty weights
             if gate_quality_weights is not None:
                 gate_diff = gate_diff * gate_quality_weights
 
+            # Average regularization loss across input features
             gate_loss = gate_diff.mean()
-            loss = loss + gate_loss_weight * gate_loss
+
+            weighted_gate_loss = gate_loss_weight * gate_loss
+
+            gate_loss_value = gate_loss.detach().item()
+            weighted_gate_loss_value = weighted_gate_loss.detach().item()
+
+            if gate_loss_weight > 0:
+                loss = loss + weighted_gate_loss
 
         # Backward pass
         loss.backward()
@@ -829,7 +896,22 @@ def _train_epoch(
         optimizer.step()
 
         # Record loss and predictions
-        total_loss += loss.item() * batch_X.size(0)
+        # Record loss components and predictions
+        batch_size_current = batch_X.size(0)
+
+        total_loss += loss.item() * batch_size_current
+
+        total_task_loss += (
+             task_loss_value * batch_size_current
+        )
+
+        total_gate_loss += (
+            gate_loss_value * batch_size_current
+        )
+
+        total_weighted_gate_loss += (
+             weighted_gate_loss_value * batch_size_current
+        )
 
         with torch.no_grad():
             if task == "classification":
@@ -848,7 +930,9 @@ def _train_epoch(
                 all_targets.extend(batch_y.cpu().numpy().flatten())
 
     # Compute average loss
-    avg_loss = total_loss / len(loader.dataset)
+    n_samples = len(loader.dataset)
+
+    avg_loss = total_loss / n_samples
 
     # Compute metrics
     metrics = _compute_metrics(
@@ -857,6 +941,15 @@ def _train_epoch(
         task,
         num_classes,
         all_probabilities=np.array(all_probabilities) if all_probabilities else None,
+    )
+
+    # Record individual loss components
+    metrics["task_loss"] = total_task_loss / n_samples
+
+    metrics["gate_loss"] = total_gate_loss / n_samples
+
+    metrics["weighted_gate_loss"] = (
+        total_weighted_gate_loss / n_samples
     )
 
     return avg_loss, metrics
